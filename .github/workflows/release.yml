@@ -1,0 +1,800 @@
+name: Release
+
+# A tag push `v<upstream patch>-clio.<n>` builds, tests and publishes the four
+# archives, the installers and SHA256SUMS. Manual runs and pull requests that
+# touch this workflow or release/ build and test the same things and publish
+# nothing.
+on:
+  push:
+    tags: ["v*-clio.*"]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - release/**
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+      signing: ${{ steps.sign.outputs.enabled }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Work out the version
+        id: v
+        run: |
+          set -euo pipefail
+          base="$(tr -d '\r\n' < VERSION)"
+          [[ "$base" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] \
+            || { echo "::error::VERSION must read x.y.z, found: $base"; exit 1; }
+          next="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag="$GITHUB_REF_NAME"
+            [[ "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+-clio\.[0-9]+)$ ]] \
+              || { echo "::error::tag must look like v1.0.2-clio.1, found: $tag"; exit 1; }
+            version="${tag#v}"
+            case "$version" in
+              "$next"-clio.*) ;;
+              *) echo "::warning::tag $tag is not for the next upstream patch ($next) after VERSION $base" ;;
+            esac
+          else
+            version="$next-clio.0"
+            tag="v$version"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Version $version (tag $tag), VERSION file reads $base" >> "$GITHUB_STEP_SUMMARY"
+      # The release job needs to know whether this run can sign for macOS even
+      # when no macOS runner picked the build up, so the secrets are looked for
+      # here too. Only their presence is read.
+      - name: Look for the signing secrets
+        id: sign
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          enabled=true
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
+            APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            [ -n "$(printenv "$name")" ] || enabled=false
+          done
+          echo "enabled=$enabled" >> "$GITHUB_OUTPUT"
+
+  linux:
+    needs: version
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: computer-use/go.mod
+      - name: Stamp VERSION in this workspace only
+        run: printf '%s\n' "$VERSION" > VERSION
+      - name: Build
+        run: make build-local
+      - name: Package
+        run: |
+          set -euo pipefail
+          name="computer-use-$VERSION-linux-amd64"
+          stage="$RUNNER_TEMP/stage"
+          rm -rf "$stage"
+          mkdir -p "$stage/licenses/golang.org/x/text" dist
+          install -m 0755 artifacts/computer-use "$stage/computer-use"
+          install -m 0644 LICENSE THIRD_PARTY_NOTICES.md "$stage/"
+          cp -R licenses/. "$stage/licenses/"
+          install -m 0644 computer-use/vendor/golang.org/x/text/LICENSE \
+            computer-use/vendor/golang.org/x/text/PATENTS "$stage/licenses/golang.org/x/text/"
+          mkdir -p "$stage/sdk"
+          cp -R sdk/python "$stage/sdk/python"
+          find "$stage/sdk" -name __pycache__ -prune -exec rm -rf {} +
+          tar --owner=0 --group=0 --numeric-owner -czf "dist/$name.tar.gz" -C "$stage" .
+          echo "## $name.tar.gz" >> "$GITHUB_STEP_SUMMARY"
+          tar -tzf "dist/$name.tar.gz" | grep -v '/$' | grep -v -e '^./licenses/' -e '^./sdk/' | sort | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "(and the licenses and sdk/python folders)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "--- full list"
+          tar -tzf "dist/$name.tar.gz" | sort
+      - name: Unpack the archive into an empty folder
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/unpacked"
+          mkdir "$RUNNER_TEMP/unpacked"
+          tar -xzf "dist/computer-use-$VERSION-linux-amd64.tar.gz" -C "$RUNNER_TEMP/unpacked"
+          ls -la "$RUNNER_TEMP/unpacked"
+      - name: "Shipped binary: version"
+        run: |
+          set -euo pipefail
+          got="$("$RUNNER_TEMP/unpacked/computer-use" version)"
+          echo "computer-use version: $got"
+          [ "$got" = "$VERSION" ]
+      - name: "Shipped binary: MCP contract smoke"
+        run: python3 scripts/smoke-mcp.py "$RUNNER_TEMP/unpacked/computer-use"
+      # The SDK smoke test starts the daemon and lists the tools without any
+      # desktop input, so it needs no display, session bus or desktop packages.
+      - name: "Shipped binary: SDK smoke"
+        run: python3 scripts/smoke-sdk.py "$RUNNER_TEMP/unpacked/computer-use"
+      - name: Installer, uninstaller and checksum tests
+        env:
+          OS: linux
+          ARCH: amd64
+          BASH_BIN: bash
+        run: |
+          set -euo pipefail
+          archive="computer-use-$VERSION-$OS-$ARCH.tar.gz"
+          root="$HOME/.local/share/computer-use"
+          sums() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
+          work="$RUNNER_TEMP/installer-test"
+          rm -rf "$work"
+          mkdir -p "$work/src" "$work/bin"
+          cp "dist/$archive" "$work/src/"
+          (cd "$work/src" && sums "$archive" > SHA256SUMS)
+          sed "s/__RELEASE_TAG__/$TAG/" release/install.sh > "$work/bin/install.sh"
+          cp release/uninstall.sh "$work/bin/uninstall.sh"
+          if grep -q '__RELEASE_TAG__' "$work/bin/install.sh"; then echo "placeholder left in install.sh"; exit 1; fi
+          export COMPUTER_USE_SOURCE="$work/src"
+          dest="$root/$VERSION"
+          [ ! -e "$dest" ]
+
+          echo "=== install from the just-built archive"
+          "$BASH_BIN" "$work/bin/install.sh" | tee "$work/install1.log"
+          last="$(tail -n 1 "$work/install1.log")"
+          case "$last" in computer-use=/*) ;; *) echo "last line is not computer-use=<absolute path>: $last"; exit 1 ;; esac
+          bin="${last#computer-use=}"
+          [ "$bin" = "$dest/computer-use" ]
+          [ "$("$bin" version)" = "$VERSION" ]
+
+          echo "=== install again: no change, same last line"
+          touch "$work/marker"
+          sleep 1
+          "$BASH_BIN" "$work/bin/install.sh" | tee "$work/install2.log"
+          [ "$(tail -n 1 "$work/install2.log")" = "$last" ]
+          [ -z "$(find "$dest" -newer "$work/marker")" ]
+
+          echo "=== uninstall one version; another file in the folder stays"
+          echo keep > "$root/keep.txt"
+          "$BASH_BIN" "$work/bin/uninstall.sh" --version "v$VERSION"
+          [ ! -e "$dest" ]
+          [ "$(cat "$root/keep.txt")" = keep ]
+          rm "$root/keep.txt"
+
+          echo "=== uninstall all"
+          "$BASH_BIN" "$work/bin/install.sh" > /dev/null
+          [ -x "$dest/computer-use" ]
+          "$BASH_BIN" "$work/bin/uninstall.sh" --all
+          [ ! -e "$dest" ]
+
+          echo "=== DQ6: an archive with one changed byte"
+          mkdir "$work/tampered"
+          cp "$work/src/"* "$work/tampered/"
+          python3 - "$work/tampered/$archive" <<'PY'
+          import sys
+          path = sys.argv[1]
+          data = bytearray(open(path, "rb").read())
+          data[len(data) // 2] ^= 1
+          open(path, "wb").write(data)
+          PY
+          rc=0
+          COMPUTER_USE_SOURCE="$work/tampered" "$BASH_BIN" "$work/bin/install.sh" > "$work/tamper.log" 2>&1 || rc=$?
+          cat "$work/tamper.log"
+          [ "$rc" -ne 0 ]
+          grep -q 'checksum mismatch' "$work/tamper.log"
+          [ ! -e "$dest" ]
+          ! ls "$root"/.partial-* 2>/dev/null
+          echo "installer stopped on the checksum and installed nothing"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: archive-linux-amd64
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  macos:
+    needs: version
+    # A tag pushed without the signing secrets publishes no macOS archive
+    # (FR9), so that run does not build macOS at all: GitHub cancels a whole
+    # run when no macOS runner picks a job up, and the release must not wait
+    # on a build it will not publish. Pull-request and manual runs still build
+    # and test macOS signed ad hoc.
+    if: ${{ !(github.event_name == 'push' && github.ref_type == 'tag' && needs.version.outputs.signing != 'true') }}
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, amd64]
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+      VERSION: ${{ needs.version.outputs.version }}
+      TAG: ${{ needs.version.outputs.tag }}
+      GOARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: computer-use/go.mod
+      - name: Stamp VERSION in this workspace only
+        run: printf '%s\n' "$VERSION" > VERSION
+      # A `secrets.*` reference is not allowed in a job-level `if`, so the
+      # secrets are looked for here and later steps branch on the output.
+      - name: Look for the signing secrets
+        id: sign
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          missing=""
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
+            APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            [ -n "$(printenv "$name")" ] || missing="$missing $name"
+          done
+          if [ -z "$missing" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "All six Apple secrets are present: the macOS archive is signed and notarized."
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Apple secrets missing:$missing. The macOS archive is built and tested signed ad hoc and is not attached to a release."
+          fi
+      # Method of clio-agent's scripts/macos_signing_keychain.sh: a throwaway
+      # keychain with the Developer ID certificate and Apple's G2 intermediate,
+      # the identity and the notary credentials checked before the build.
+      - name: Import the Developer ID certificate into a throwaway keychain
+        if: steps.sign.outputs.enabled == 'true'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          G2_URL="https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer"
+          G2_SHA256="f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a"
+          KEYCHAIN="$RUNNER_TEMP/computer-use-signing.keychain-db"
+          case "$APPLE_SIGNING_IDENTITY" in
+            "Developer ID Application: "*"($APPLE_TEAM_ID)") ;;
+            *) echo "::error::APPLE_SIGNING_IDENTITY is not a Developer ID Application identity of team APPLE_TEAM_ID"; exit 1 ;;
+          esac
+          password="$(openssl rand -hex 24)"
+          security create-keychain -p "$password" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$password" "$KEYCHAIN"
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/signing.p12"
+          security import "$RUNNER_TEMP/signing.p12" -k "$KEYCHAIN" -P "$APPLE_CERTIFICATE_PASSWORD" \
+            -f pkcs12 -T /usr/bin/codesign -T /usr/bin/security > /dev/null
+          rm -f "$RUNNER_TEMP/signing.p12"
+          curl -fsSL --retry 3 "$G2_URL" -o "$RUNNER_TEMP/DeveloperIDG2CA.cer"
+          echo "$G2_SHA256  $RUNNER_TEMP/DeveloperIDG2CA.cer" | shasum -a 256 --check --quiet
+          if ! security find-certificate -Z -a "$KEYCHAIN" | grep -qi "SHA-256 hash: $G2_SHA256"; then
+            security add-certificates -k "$KEYCHAIN" "$RUNNER_TEMP/DeveloperIDG2CA.cer"
+          fi
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$KEYCHAIN" > /dev/null
+          # shellcheck disable=SC2046
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | xargs)
+          identities="$(security find-identity -v -p codesigning "$KEYCHAIN")"
+          echo "$identities"
+          grep -qF "\"$APPLE_SIGNING_IDENTITY\"" <<<"$identities" \
+            || { echo "::error::find-identity does not list APPLE_SIGNING_IDENTITY as a valid codesigning identity"; exit 1; }
+          echo "SIGNING_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+          xcrun notarytool history --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" --output-format json > /dev/null \
+            || { echo "::error::Apple's notary service rejected APPLE_ID, APPLE_PASSWORD and APPLE_TEAM_ID"; exit 1; }
+          echo "Notary service accepted the Apple Account credentials."
+      - name: Build
+        env:
+          COMPUTER_USE_CODESIGN_IDENTITY: ${{ steps.sign.outputs.enabled == 'true' && secrets.APPLE_SIGNING_IDENTITY || '' }}
+        run: make build-macos
+      # build.sh signs without the hardened runtime or a timestamp, which the
+      # notary service requires, so every piece is signed again with both.
+      - name: Sign with hardened runtime and a secure timestamp
+        if: steps.sign.outputs.enabled == 'true'
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          out=artifacts/macos
+          app="$out/ComputerUseProvider.app"
+          sign() {
+            codesign --force --sign "$APPLE_SIGNING_IDENTITY" --options runtime --timestamp \
+              --keychain "$SIGNING_KEYCHAIN" "$@"
+          }
+          sign "$app/Contents/Frameworks/libComputerUseProviderKit.dylib"
+          sign "$app/Contents/MacOS/computer-use-macos-provider"
+          sign "$app"
+          sign "$out/computer-use"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign --verify --strict --verbose=2 "$out/computer-use"
+          id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")"
+          [ "$id" = "org.computer-use.provider.v2" ] || { echo "::error::bundle identifier changed to $id"; exit 1; }
+      - name: Notarize and staple the bundle
+        if: steps.sign.outputs.enabled == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          out=artifacts/macos
+          submit="$RUNNER_TEMP/notary-submit"
+          rm -rf "$submit"
+          mkdir "$submit"
+          ditto "$out/ComputerUseProvider.app" "$submit/ComputerUseProvider.app"
+          ditto "$out/computer-use" "$submit/computer-use"
+          ditto -c -k --sequesterRsrc "$submit" "$RUNNER_TEMP/notary-submit.zip"
+          result="$RUNNER_TEMP/notary-result.json"
+          xcrun notarytool submit "$RUNNER_TEMP/notary-submit.zip" --apple-id "$APPLE_ID" \
+            --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" \
+            --wait --timeout 60m --output-format json > "$result"
+          status="$(jq -r .status "$result")"
+          id="$(jq -r .id "$result")"
+          echo "notarization $id: $status"
+          xcrun notarytool log "$id" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" "$RUNNER_TEMP/notary-log.json" || true
+          [ -f "$RUNNER_TEMP/notary-log.json" ] && jq '{status, statusSummary, issues}' "$RUNNER_TEMP/notary-log.json"
+          [ "$status" = Accepted ] || { echo "::error::Apple notarization returned $status"; exit 1; }
+          xcrun stapler staple "$out/ComputerUseProvider.app"
+          xcrun stapler validate "$out/ComputerUseProvider.app"
+      - name: Package
+        run: |
+          set -euo pipefail
+          export COPYFILE_DISABLE=1
+          name="computer-use-$VERSION-darwin-$GOARCH"
+          out=artifacts/macos
+          stage="$RUNNER_TEMP/stage"
+          rm -rf "$stage"
+          mkdir -p dist "$stage"
+          ditto "$out/computer-use" "$stage/computer-use"
+          ditto "$out/ComputerUseProvider.app" "$stage/ComputerUseProvider.app"
+          cp "$out/LICENSE" "$out/THIRD_PARTY_NOTICES.md" "$stage/"
+          ditto "$out/licenses" "$stage/licenses"
+          mkdir -p "$stage/sdk"
+          cp -R sdk/python "$stage/sdk/python"
+          find "$stage/sdk" -name __pycache__ -prune -exec rm -rf {} +
+          tar -czf "dist/$name.tar.gz" -C "$stage" .
+          echo "## $name.tar.gz" >> "$GITHUB_STEP_SUMMARY"
+          tar -tzf "dist/$name.tar.gz" | grep -v '/$' | grep -v -e '/licenses/' -e '/sdk/' -e 'ComputerUseProvider.app/' | sort | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "(and ComputerUseProvider.app, the licenses and sdk/python folders)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "--- full list"
+          tar -tzf "dist/$name.tar.gz" | sort
+      - name: Rosetta for the Intel archive
+        if: matrix.arch == 'amd64'
+        run: arch -x86_64 /usr/bin/true || sudo softwareupdate --install-rosetta --agree-to-license
+      - name: Unpack the archive into an empty folder
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/unpacked"
+          mkdir "$RUNNER_TEMP/unpacked"
+          tar -xzf "dist/computer-use-$VERSION-darwin-$GOARCH.tar.gz" -C "$RUNNER_TEMP/unpacked"
+          ls -la "$RUNNER_TEMP/unpacked"
+          file "$RUNNER_TEMP/unpacked/computer-use" "$RUNNER_TEMP/unpacked/ComputerUseProvider.app/Contents/MacOS/computer-use-macos-provider"
+      - name: "Shipped binary: version"
+        run: |
+          set -euo pipefail
+          got="$("$RUNNER_TEMP/unpacked/computer-use" version)"
+          echo "computer-use version: $got"
+          [ "$got" = "$VERSION" ]
+          plist="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$RUNNER_TEMP/unpacked/ComputerUseProvider.app/Contents/Info.plist")"
+          echo "bundle version: $plist"
+          [ "$plist" = "$VERSION" ]
+      - name: "Shipped bundle: signature, stapled ticket and Gatekeeper"
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          SIGNED: ${{ steps.sign.outputs.enabled }}
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/unpacked/ComputerUseProvider.app"
+          bin="$RUNNER_TEMP/unpacked/computer-use"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign --verify --strict --verbose=2 "$bin"
+          if [ "$SIGNED" != true ]; then
+            echo "::notice::Signed ad hoc: no ticket or Gatekeeper assessment to check without the Apple secrets."
+            exit 0
+          fi
+          check_code() {
+            details="$(codesign -d --verbose=4 "$1" 2>&1)"
+            grep -q "^Authority=Developer ID Application: " <<<"$details" || { echo "::error::$1 is not signed with a Developer ID Application identity"; return 1; }
+            grep -q "^TeamIdentifier=$APPLE_TEAM_ID\$" <<<"$details" || { echo "::error::$1 is not signed by team $APPLE_TEAM_ID"; return 1; }
+            grep -q "^Timestamp=" <<<"$details" || { echo "::error::$1 has no secure timestamp"; return 1; }
+            grep -Eq "flags=0x[0-9a-f]+\([^)]*runtime" <<<"$details" || { echo "::error::$1 lacks the hardened runtime"; return 1; }
+          }
+          check_code "$app"
+          check_code "$app/Contents/MacOS/computer-use-macos-provider"
+          check_code "$app/Contents/Frameworks/libComputerUseProviderKit.dylib"
+          check_code "$bin"
+          attempt=1
+          until xcrun stapler validate "$app"; do
+            [ "$attempt" -lt 4 ] || { echo "::error::stapled ticket did not validate"; exit 1; }
+            echo "::warning::stapler validate failed (attempt $attempt); retrying"
+            sleep $((attempt * 15)); attempt=$((attempt + 1))
+          done
+          assessment="$(spctl --assess --type execute -vv "$app" 2>&1)" || { echo "$assessment"; exit 1; }
+          echo "$assessment"
+          grep -q "source=Notarized Developer ID" <<<"$assessment" \
+            || { echo "::error::Gatekeeper does not accept the bundle as notarized"; exit 1; }
+          # A bare command-line tool cannot carry a stapled ticket, and spctl
+          # answers "does not seem to be an app" for one. Its notarization is
+          # the accepted submission above; the output is kept as evidence.
+          binassess="$(spctl --assess --type execute -vv "$bin" 2>&1)" || true
+          echo "spctl on computer-use: $binassess"
+      - name: "Shipped binary: MCP contract smoke"
+        run: python3 scripts/smoke-mcp.py "$RUNNER_TEMP/unpacked/computer-use"
+      - name: "Shipped binary: SDK smoke"
+        run: python3 scripts/smoke-sdk.py "$RUNNER_TEMP/unpacked/computer-use"
+      - name: Installer, uninstaller and checksum tests
+        env:
+          OS: darwin
+          ARCH: ${{ matrix.arch }}
+          COMPUTER_USE_ARCH: ${{ matrix.arch }}
+          BASH_BIN: /bin/bash
+        run: |
+          set -euo pipefail
+          archive="computer-use-$VERSION-$OS-$ARCH.tar.gz"
+          root="$HOME/Library/Application Support/computer-use"
+          work="$RUNNER_TEMP/installer-test"
+          rm -rf "$work"
+          mkdir -p "$work/src" "$work/bin"
+          cp "dist/$archive" "$work/src/"
+          (cd "$work/src" && shasum -a 256 "$archive" > SHA256SUMS)
+          sed "s/__RELEASE_TAG__/$TAG/" release/install.sh > "$work/bin/install.sh"
+          cp release/uninstall.sh "$work/bin/uninstall.sh"
+          if grep -q '__RELEASE_TAG__' "$work/bin/install.sh"; then echo "placeholder left in install.sh"; exit 1; fi
+          "$BASH_BIN" --version | head -n 1
+          export COMPUTER_USE_SOURCE="$work/src"
+          dest="$root/$VERSION"
+          [ ! -e "$dest" ]
+
+          echo "=== install from the just-built archive (the runner is Apple silicon; COMPUTER_USE_ARCH names the archive to take)"
+          "$BASH_BIN" "$work/bin/install.sh" | tee "$work/install1.log"
+          last="$(tail -n 1 "$work/install1.log")"
+          case "$last" in computer-use=/*) ;; *) echo "last line is not computer-use=<absolute path>: $last"; exit 1 ;; esac
+          bin="${last#computer-use=}"
+          [ "$bin" = "$dest/computer-use" ]
+          [ "$("$bin" version)" = "$VERSION" ]
+
+          echo "=== install again: no change, same last line"
+          touch "$work/marker"
+          sleep 1
+          "$BASH_BIN" "$work/bin/install.sh" | tee "$work/install2.log"
+          [ "$(tail -n 1 "$work/install2.log")" = "$last" ]
+          [ -z "$(find "$dest" -newer "$work/marker")" ]
+
+          echo "=== uninstall one version; another file in the folder stays"
+          echo keep > "$root/keep.txt"
+          "$BASH_BIN" "$work/bin/uninstall.sh" --version "v$VERSION"
+          [ ! -e "$dest" ]
+          [ "$(cat "$root/keep.txt")" = keep ]
+          rm "$root/keep.txt"
+
+          echo "=== uninstall all"
+          "$BASH_BIN" "$work/bin/install.sh" > /dev/null
+          [ -x "$dest/computer-use" ]
+          "$BASH_BIN" "$work/bin/uninstall.sh" --all
+          [ ! -e "$dest" ]
+
+          echo "=== DQ6: an archive with one changed byte"
+          mkdir "$work/tampered"
+          cp "$work/src/"* "$work/tampered/"
+          python3 - "$work/tampered/$archive" <<'PY'
+          import sys
+          path = sys.argv[1]
+          data = bytearray(open(path, "rb").read())
+          data[len(data) // 2] ^= 1
+          open(path, "wb").write(data)
+          PY
+          rc=0
+          COMPUTER_USE_SOURCE="$work/tampered" "$BASH_BIN" "$work/bin/install.sh" > "$work/tamper.log" 2>&1 || rc=$?
+          cat "$work/tamper.log"
+          [ "$rc" -ne 0 ]
+          grep -q 'checksum mismatch' "$work/tamper.log"
+          [ ! -e "$dest" ]
+          ! ls "$root"/.partial-* 2>/dev/null
+
+          echo "=== a release with no macOS archive: install.sh stops with a sentence saying so"
+          mkdir "$work/nomac"
+          echo "0000000000000000000000000000000000000000000000000000000000000000  computer-use-$VERSION-linux-amd64.tar.gz" > "$work/nomac/SHA256SUMS"
+          rc=0
+          COMPUTER_USE_SOURCE="$work/nomac" "$BASH_BIN" "$work/bin/install.sh" > "$work/nomac.log" 2>&1 || rc=$?
+          cat "$work/nomac.log"
+          [ "$rc" -ne 0 ]
+          grep -q 'macOS is not in release' "$work/nomac.log"
+          [ ! -e "$dest" ]
+      - name: Delete the signing keychain
+        if: always() && steps.sign.outputs.enabled == 'true'
+        run: |
+          rm -f "$RUNNER_TEMP/signing.p12"
+          if [ -n "${SIGNING_KEYCHAIN:-}" ] && [ -f "$SIGNING_KEYCHAIN" ]; then
+            security delete-keychain "$SIGNING_KEYCHAIN"
+          fi
+      # Only a signed and notarized archive is a release asset. An ad hoc one is
+      # kept under another name so a run can be inspected.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.sign.outputs.enabled == 'true' && 'archive' || 'adhoc' }}-darwin-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  windows:
+    needs: version
+    runs-on: windows-2022
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: computer-use/go.mod
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: "8.0.x"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.14"
+      - name: Stamp VERSION in this workspace only
+        shell: bash
+        run: printf '%s\n' "$VERSION" > VERSION
+      # The archive is not signed: nothing in this workflow signs a Windows binary.
+      - name: Build
+        shell: pwsh
+        run: ./computer-use/native/windows/build.ps1 -OutputDirectory "$PWD/artifacts/windows"
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="computer-use-$VERSION-windows-amd64"
+          out=artifacts/windows
+          stage="$RUNNER_TEMP/stage"
+          rm -rf "$stage"
+          mkdir -p dist "$stage/sdk"
+          for f in computer-use.exe computer-use-windows-provider.exe computer-use-input-ack.dll LICENSE THIRD_PARTY_NOTICES.md; do
+            cp "$out/$f" "$stage/$f"
+          done
+          cp -R "$out/licenses" "$stage/licenses"
+          cp -R sdk/python "$stage/sdk/python"
+          find "$stage/sdk" -name __pycache__ -prune -exec rm -rf {} +
+          python - "$stage" "dist/$name.zip" <<'PY'
+          import os
+          import sys
+          import zipfile
+
+          stage, target = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
+              for folder, folders, files in os.walk(stage):
+                  folders.sort()
+                  for file in sorted(files):
+                      path = os.path.join(folder, file)
+                      archive.write(path, os.path.relpath(path, stage).replace(os.sep, "/"))
+          PY
+          echo "## $name.zip" >> "$GITHUB_STEP_SUMMARY"
+          python -m zipfile -l "dist/$name.zip" | grep -v -e 'licenses/' -e 'sdk/' | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "(and the licenses and sdk/python folders)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "--- full list"
+          python -m zipfile -l "dist/$name.zip"
+      - name: Unpack the archive into an empty folder
+        shell: pwsh
+        run: |
+          $target = Join-Path $env:RUNNER_TEMP 'unpacked'
+          if (Test-Path $target) { Remove-Item -Recurse -Force $target }
+          New-Item -ItemType Directory -Path $target | Out-Null
+          Expand-Archive -LiteralPath "dist/computer-use-$env:VERSION-windows-amd64.zip" -DestinationPath $target
+          Get-ChildItem $target | Format-Table -AutoSize
+      - name: "Shipped binary: version"
+        shell: pwsh
+        run: |
+          $got = (& "$env:RUNNER_TEMP\unpacked\computer-use.exe" version).Trim()
+          Write-Output "computer-use version: $got"
+          if ($got -ne $env:VERSION) { throw "version is $got, expected $env:VERSION" }
+      - name: "Shipped binary: MCP contract smoke"
+        run: python scripts/smoke-mcp.py "$env:RUNNER_TEMP\unpacked\computer-use.exe"
+      - name: "Shipped binary: SDK smoke"
+        run: python scripts/smoke-sdk.py "$env:RUNNER_TEMP\unpacked\computer-use.exe"
+      - name: Installer, uninstaller and checksum tests under Windows PowerShell 5.1 and PowerShell 7
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="computer-use-$VERSION-windows-amd64.zip"
+          work="$RUNNER_TEMP/installer-test"
+          rm -rf "$work"
+          mkdir -p "$work/src" "$work/bin"
+          cp "dist/$archive" "$work/src/"
+          (cd "$work/src" && sha256sum "$archive" > SHA256SUMS)
+          sed "s/__RELEASE_TAG__/$TAG/" release/install.ps1 > "$work/bin/install.ps1"
+          cp release/uninstall.ps1 "$work/bin/uninstall.ps1"
+          if grep -q '__RELEASE_TAG__' "$work/bin/install.ps1"; then echo "placeholder left in install.ps1"; exit 1; fi
+          mkdir "$work/tampered"
+          cp "$work/src/"* "$work/tampered/"
+          python - "$work/tampered/$archive" <<'PY'
+          import sys
+          path = sys.argv[1]
+          data = bytearray(open(path, "rb").read())
+          data[len(data) // 2] ^= 1
+          open(path, "wb").write(data)
+          PY
+          root="$(cygpath -u "$LOCALAPPDATA")/Programs/computer-use"
+          dest="$root/$VERSION"
+          install_ps1="$(cygpath -w "$work/bin/install.ps1")"
+          uninstall_ps1="$(cygpath -w "$work/bin/uninstall.ps1")"
+          for shellname in powershell pwsh; do
+            echo "################ $shellname"
+            "$shellname" -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
+            ps() { "$shellname" -NoProfile -ExecutionPolicy Bypass -File "$@"; }
+            export COMPUTER_USE_SOURCE="$(cygpath -w "$work/src")"
+            [ ! -e "$dest" ]
+
+            echo "=== install from the just-built archive"
+            ps "$install_ps1" | tee "$work/install1.log"
+            last="$(tail -n 1 "$work/install1.log" | tr -d '\r')"
+            case "$last" in computer-use=[A-Za-z]:\\*) ;; *) echo "last line is not computer-use=<absolute path>: $last"; exit 1 ;; esac
+            bin="${last#computer-use=}"
+            [ "$(cygpath -u "$bin")" = "$dest/computer-use.exe" ]
+            [ "$("$(cygpath -u "$bin")" version | tr -d '\r')" = "$VERSION" ]
+
+            echo "=== install again: no change, same last line"
+            touch "$work/marker"
+            sleep 1
+            ps "$install_ps1" | tee "$work/install2.log"
+            [ "$(tail -n 1 "$work/install2.log" | tr -d '\r')" = "$last" ]
+            [ -z "$(find "$dest" -newer "$work/marker")" ]
+
+            echo "=== uninstall one version; another file in the folder stays"
+            echo keep > "$root/keep.txt"
+            ps "$uninstall_ps1" -Version "v$VERSION"
+            [ ! -e "$dest" ]
+            [ "$(tr -d '\r' < "$root/keep.txt")" = keep ]
+            rm "$root/keep.txt"
+
+            echo "=== uninstall all"
+            ps "$install_ps1" > /dev/null
+            [ -f "$dest/computer-use.exe" ]
+            ps "$uninstall_ps1" -All
+            [ ! -e "$dest" ]
+
+            echo "=== DQ6: an archive with one changed byte"
+            rc=0
+            COMPUTER_USE_SOURCE="$(cygpath -w "$work/tampered")" ps "$install_ps1" > "$work/tamper.log" 2>&1 || rc=$?
+            cat "$work/tamper.log"
+            [ "$rc" -ne 0 ]
+            grep -q 'checksum mismatch' "$work/tamper.log"
+            [ ! -e "$dest" ]
+            ! ls "$root"/.partial-* 2>/dev/null
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: archive-windows-amd64
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    # Only a tag push publishes, and only after Linux and Windows passed.
+    # macOS has to pass too when the release carries macOS archives. Without
+    # the signing secrets it carries none (FR9) and the macOS job is skipped.
+    if: >-
+      always()
+      && github.event_name == 'push' && github.ref_type == 'tag'
+      && needs.version.result == 'success'
+      && needs.linux.result == 'success'
+      && needs.windows.result == 'success'
+      && (needs.macos.result == 'success'
+          || (needs.macos.result == 'skipped' && needs.version.outputs.signing != 'true'))
+    needs: [version, linux, macos, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TAG: ${{ needs.version.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: archive-*
+          path: dist
+          merge-multiple: true
+      - name: Stamp the installers with the release tag
+        run: |
+          set -euo pipefail
+          sed "s/__RELEASE_TAG__/$TAG/" release/install.sh > dist/install.sh
+          sed "s/__RELEASE_TAG__/$TAG/" release/install.ps1 > dist/install.ps1
+          cp release/uninstall.sh release/uninstall.ps1 dist/
+          chmod +x dist/install.sh dist/uninstall.sh
+          for f in dist/install.sh dist/install.ps1; do
+            if grep -q '__RELEASE_TAG__' "$f"; then echo "placeholder left in $f"; exit 1; fi
+            grep -q "$TAG" "$f"
+          done
+          bash -n dist/install.sh
+          bash -n dist/uninstall.sh
+      - name: Which archives this release carries
+        id: archives
+        run: |
+          set -euo pipefail
+          ls -l dist
+          [ -f "dist/computer-use-$VERSION-linux-amd64.tar.gz" ]
+          [ -f "dist/computer-use-$VERSION-windows-amd64.zip" ]
+          mac="$(find dist -name "computer-use-$VERSION-darwin-*.tar.gz" | wc -l | tr -d ' ')"
+          case "$mac" in
+            0) echo "mac=false" >> "$GITHUB_OUTPUT" ;;
+            2) echo "mac=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::expected both macOS archives or none, found $mac"; exit 1 ;;
+          esac
+      - name: Checksums and release notes
+        env:
+          MAC: ${{ steps.archives.outputs.mac }}
+          MACOS_RESULT: ${{ needs.macos.result }}
+        run: |
+          set -euo pipefail
+          # Fetched by address, with no remote added: a second remote makes
+          # `gh` guess which repository a command is for.
+          git fetch --no-tags https://github.com/microsoft/Hybrid-Computer-Use.git main
+          base="$(git merge-base HEAD FETCH_HEAD)"
+          (cd dist && sha256sum computer-use-*.tar.gz computer-use-*.zip install.sh install.ps1 uninstall.sh uninstall.ps1 > SHA256SUMS && cat SHA256SUMS)
+          {
+            echo "computer-use $VERSION: the Hybrid Computer Use driver built from upstream commit [\`${base:0:12}\`](https://github.com/microsoft/Hybrid-Computer-Use/commit/$base) (\`$base\`)."
+            echo
+            echo "## Install"
+            echo
+            echo "Linux and macOS:"
+            echo
+            echo '```sh'
+            echo "curl -fsSL -o install.sh https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/install.sh"
+            echo "bash install.sh"
+            echo '```'
+            echo
+            echo "Windows (PowerShell 5.1 or 7):"
+            echo
+            echo '```powershell'
+            echo "Invoke-WebRequest -UseBasicParsing -OutFile install.ps1 https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/install.ps1"
+            echo ".\\install.ps1"
+            echo '```'
+            echo
+            echo "The installers need no administrator rights, write nothing to PATH or a shell profile, check the archive against \`SHA256SUMS\` and print \`computer-use=<path>\` on their last line. See release/README.md."
+            echo
+            echo "## Windows"
+            echo
+            echo "The Windows binaries are not signed. They run on most machines; a machine with Smart App Control or an App Control policy refuses them."
+            echo
+            if [ "$MAC" = true ]; then
+              echo "## macOS"
+              echo
+              echo "The macOS archives are signed with a Developer ID identity and notarized by Apple, and the ticket is stapled to \`ComputerUseProvider.app\`."
+            else
+              echo "## macOS"
+              echo
+              echo "macOS is not in this release: it was cut without the Apple signing secrets, so no macOS archive was built for it (macOS result: $MACOS_RESULT). The macOS build is tested, signed ad hoc, on pull-request and manual runs. The next release with the secrets present carries the macOS archives."
+            fi
+            echo
+            echo "## SHA-256"
+            echo
+            echo '```'
+            cat dist/SHA256SUMS
+            echo '```'
+          } > notes.md
+          cat notes.md
+      - name: Publish the release
+        env:
+          MAC: ${{ steps.archives.outputs.mac }}
+        run: |
+          set -euo pipefail
+          flags=()
+          if [ "$MAC" != true ]; then flags+=(--prerelease); fi
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "computer-use $VERSION" --notes-file notes.md "${flags[@]}"
