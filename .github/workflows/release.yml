@@ -85,12 +85,6 @@ jobs:
           echo "(and the licenses and sdk/python folders)" | tee -a "$GITHUB_STEP_SUMMARY"
           echo "--- full list"
           tar -tzf "dist/$name.tar.gz" | sort
-      - name: Desktop runtime for the SDK smoke test
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            python3 python3-gi gir1.2-atspi-2.0 gir1.2-gtk-3.0 gir1.2-gdkpixbuf-2.0 \
-            xdotool wmctrl x11-utils libxres1 xvfb dbus dbus-x11 at-spi2-core
       - name: Unpack the archive into an empty folder
         run: |
           set -euo pipefail
@@ -106,13 +100,10 @@ jobs:
           [ "$got" = "$VERSION" ]
       - name: "Shipped binary: MCP contract smoke"
         run: python3 scripts/smoke-mcp.py "$RUNNER_TEMP/unpacked/computer-use"
-      - name: "Shipped binary: SDK smoke, no desktop session (probe)"
-        continue-on-error: true
+      # The SDK smoke test starts the daemon and lists the tools without any
+      # desktop input, so it needs no display, session bus or desktop packages.
+      - name: "Shipped binary: SDK smoke"
         run: python3 scripts/smoke-sdk.py "$RUNNER_TEMP/unpacked/computer-use"
-      - name: "Shipped binary: SDK smoke, in an Xvfb session with a session bus"
-        run: |
-          xvfb-run -a -s '-screen 0 1280x800x24' \
-            dbus-run-session -- python3 scripts/smoke-sdk.py "$RUNNER_TEMP/unpacked/computer-use"
       - name: Installer, uninstaller and checksum tests
         env:
           OS: linux
@@ -417,7 +408,6 @@ jobs:
       - name: "Shipped binary: MCP contract smoke"
         run: python3 scripts/smoke-mcp.py "$RUNNER_TEMP/unpacked/computer-use"
       - name: "Shipped binary: SDK smoke"
-        continue-on-error: true
         run: python3 scripts/smoke-sdk.py "$RUNNER_TEMP/unpacked/computer-use"
       - name: Installer, uninstaller and checksum tests
         env:
