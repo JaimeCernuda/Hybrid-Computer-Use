@@ -201,6 +201,12 @@ jobs:
 
   macos:
     needs: version
+    # A tag pushed without the signing secrets publishes no macOS archive
+    # (FR9), so that run does not build macOS at all: GitHub cancels a whole
+    # run when no macOS runner picks a job up, and the release must not wait
+    # on a build it will not publish. Pull-request and manual runs still build
+    # and test macOS signed ad hoc.
+    if: ${{ !(github.event_name == 'push' && github.ref_type == 'tag' && needs.version.outputs.signing != 'true') }}
     runs-on: macos-15
     strategy:
       fail-fast: false
@@ -678,9 +684,7 @@ jobs:
   release:
     # Only a tag push publishes, and only after Linux and Windows passed.
     # macOS has to pass too when the release carries macOS archives. Without
-    # the signing secrets it carries none (FR9), so a macOS build that GitHub
-    # cancelled for want of a runner does not hold the release back; a macOS
-    # build that failed still does.
+    # the signing secrets it carries none (FR9) and the macOS job is skipped.
     if: >-
       always()
       && github.event_name == 'push' && github.ref_type == 'tag'
@@ -688,7 +692,7 @@ jobs:
       && needs.linux.result == 'success'
       && needs.windows.result == 'success'
       && (needs.macos.result == 'success'
-          || (needs.macos.result == 'cancelled' && needs.version.outputs.signing != 'true'))
+          || (needs.macos.result == 'skipped' && needs.version.outputs.signing != 'true'))
     needs: [version, linux, macos, windows]
     runs-on: ubuntu-24.04
     permissions:
@@ -774,11 +778,7 @@ jobs:
             else
               echo "## macOS"
               echo
-              if [ "$MACOS_RESULT" = success ]; then
-                echo "macOS is not in this release: it was built without the Apple signing secrets, so its macOS archives were not published. The next release with the secrets present carries them."
-              else
-                echo "macOS is not in this release: it was built without the Apple signing secrets, and GitHub had no macOS runner for this run, so the macOS build was not run on this commit. The next release with the secrets present carries the macOS archives."
-              fi
+              echo "macOS is not in this release: it was cut without the Apple signing secrets, so no macOS archive was built for it (macOS result: $MACOS_RESULT). The macOS build is tested, signed ad hoc, on pull-request and manual runs. The next release with the secrets present carries the macOS archives."
             fi
             echo
             echo "## SHA-256"
