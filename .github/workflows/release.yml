@@ -22,6 +22,7 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
       tag: ${{ steps.v.outputs.tag }}
+      signing: ${{ steps.sign.outputs.enabled }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Work out the version
@@ -48,6 +49,25 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "Version $version (tag $tag), VERSION file reads $base" >> "$GITHUB_STEP_SUMMARY"
+      # The release job needs to know whether this run can sign for macOS even
+      # when no macOS runner picked the build up, so the secrets are looked for
+      # here too. Only their presence is read.
+      - name: Look for the signing secrets
+        id: sign
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          enabled=true
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
+            APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            [ -n "$(printenv "$name")" ] || enabled=false
+          done
+          echo "enabled=$enabled" >> "$GITHUB_OUTPUT"
 
   linux:
     needs: version
@@ -656,8 +676,19 @@ jobs:
           retention-days: 7
 
   release:
-    # Only a tag push publishes.
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    # Only a tag push publishes, and only after Linux and Windows passed.
+    # macOS has to pass too when the release carries macOS archives. Without
+    # the signing secrets it carries none (FR9), so a macOS build that GitHub
+    # cancelled for want of a runner does not hold the release back; a macOS
+    # build that failed still does.
+    if: >-
+      always()
+      && github.event_name == 'push' && github.ref_type == 'tag'
+      && needs.version.result == 'success'
+      && needs.linux.result == 'success'
+      && needs.windows.result == 'success'
+      && (needs.macos.result == 'success'
+          || (needs.macos.result == 'cancelled' && needs.version.outputs.signing != 'true'))
     needs: [version, linux, macos, windows]
     runs-on: ubuntu-24.04
     permissions:
@@ -704,6 +735,7 @@ jobs:
       - name: Checksums and release notes
         env:
           MAC: ${{ steps.archives.outputs.mac }}
+          MACOS_RESULT: ${{ needs.macos.result }}
         run: |
           set -euo pipefail
           git remote add upstream https://github.com/microsoft/Hybrid-Computer-Use.git
@@ -742,7 +774,11 @@ jobs:
             else
               echo "## macOS"
               echo
-              echo "macOS is not in this release: it was built without the Apple signing secrets, so its macOS archives were not published. The next release with the secrets present carries them."
+              if [ "$MACOS_RESULT" = success ]; then
+                echo "macOS is not in this release: it was built without the Apple signing secrets, so its macOS archives were not published. The next release with the secrets present carries them."
+              else
+                echo "macOS is not in this release: it was built without the Apple signing secrets, and GitHub had no macOS runner for this run, so the macOS build was not run on this commit. The next release with the secrets present carries the macOS archives."
+              fi
             fi
             echo
             echo "## SHA-256"
