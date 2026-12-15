@@ -742,9 +742,10 @@ jobs:
           MACOS_RESULT: ${{ needs.macos.result }}
         run: |
           set -euo pipefail
-          git remote add upstream https://github.com/microsoft/Hybrid-Computer-Use.git
-          git fetch --no-tags upstream main
-          base="$(git merge-base HEAD upstream/main)"
+          # Fetched by address, with no remote added: a second remote makes
+          # `gh` guess which repository a command is for.
+          git fetch --no-tags https://github.com/microsoft/Hybrid-Computer-Use.git main
+          base="$(git merge-base HEAD FETCH_HEAD)"
           (cd dist && sha256sum computer-use-*.tar.gz computer-use-*.zip install.sh install.ps1 uninstall.sh uninstall.ps1 > SHA256SUMS && cat SHA256SUMS)
           {
             echo "computer-use $VERSION: the Hybrid Computer Use driver built from upstream commit [\`${base:0:12}\`](https://github.com/microsoft/Hybrid-Computer-Use/commit/$base) (\`$base\`)."
@@ -795,5 +796,5 @@ jobs:
           set -euo pipefail
           flags=()
           if [ "$MAC" != true ]; then flags+=(--prerelease); fi
-          gh release create "$TAG" dist/* --verify-tag --title "computer-use $VERSION" \
-            --notes-file notes.md "${flags[@]}"
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "computer-use $VERSION" --notes-file notes.md "${flags[@]}"
